@@ -196,7 +196,7 @@ class ProgressPage(QWidget):
                 print("STORAGE COMMANDS:")
                 for i, c in enumerate(commands):
                     print(f"  [{i}] {c}")
-                from ui.disk import SCHEME_BTRFS, SCHEME_THIN, _vg_name_blocked
+                from ui.disk import SCHEME_LVM, SCHEME_THIN, _vg_name_blocked
 
                 scheme = disk_config.get("storage_scheme") or (
                     SCHEME_THIN if disk_config.get("lvm_thin") else None
@@ -205,7 +205,7 @@ class ProgressPage(QWidget):
                 print(
                     f"Install scheme={scheme} VG={vg_now} PV={disk_config.get('lvm_pv')}"
                 )
-                if scheme != SCHEME_BTRFS:
+                if scheme in (SCHEME_LVM, SCHEME_THIN):
                     if not vg_now:
                         raise RuntimeError("No LVM VG name selected for install")
                     if _vg_name_blocked(vg_now):

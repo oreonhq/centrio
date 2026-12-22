@@ -43,6 +43,7 @@ PART_TYPE_BIOS_BOOT = "21686148-6449-6E6F-744E-656564454649"
 SCHEME_THIN = "lvm_thin"
 SCHEME_LVM = "lvm"
 SCHEME_BTRFS = "btrfs"
+SCHEME_PLAIN = "plain"
 
 
 def _dm_leaf(name):
@@ -215,36 +216,45 @@ def _sfdisk_cmd(disk, script):
     ]
 
 
-def _clean_install_sfdisk_script(is_uefi, root_part_type=PART_TYPE_LVM):
+def _clean_install_sfdisk_script(is_uefi, root_part_type=PART_TYPE_LVM, home_start_mib=None):
     root_name = "root" if root_part_type == PART_TYPE_LINUX else "lvm"
+    root_size = f" size={int(home_start_mib) - (ESP_END_MIB if is_uefi else 3) - BOOT_SIZE_MIB}MiB," if home_start_mib else ""
+    home_line = f"\nname=home, start={int(home_start_mib)}MiB, type={PART_TYPE_LINUX}" if home_start_mib else ""
     if is_uefi:
         return (
             "label: gpt\n"
             f"name=ESP, start=1MiB, size=512MiB, type={PART_TYPE_ESP}\n"
             f"name=boot, start={ESP_END_MIB}MiB, size={BOOT_SIZE_MIB}MiB, "
             f"type={PART_TYPE_LINUX}\n"
-            f"name={root_name}, start={ESP_END_MIB + BOOT_SIZE_MIB}MiB, "
-            f"type={root_part_type}\n"
+            f"name={root_name}, start={ESP_END_MIB + BOOT_SIZE_MIB}MiB,{root_size} "
+            f"type={root_part_type}{home_line}\n"
         )
     return (
         "label: gpt\n"
         f"name=biosboot, start=1MiB, size=2MiB, type={PART_TYPE_BIOS_BOOT}\n"
         f"name=boot, start=3MiB, size={BOOT_SIZE_MIB}MiB, "
         f"type={PART_TYPE_LINUX}\n"
-        f"name={root_name}, start={3 + BOOT_SIZE_MIB}MiB, "
-        f"type={root_part_type}\n"
+        f"name={root_name}, start={3 + BOOT_SIZE_MIB}MiB,{root_size} "
+        f"type={root_part_type}{home_line}\n"
     )
 
 
-def _dual_boot_sfdisk_append(disk, boot_num, root_num, start_mib, boot_end_mib, end_mib, root_part_type=PART_TYPE_LVM):
+def _dual_boot_sfdisk_append(disk, boot_num, root_num, start_mib, boot_end_mib, end_mib, root_part_type=PART_TYPE_LVM, home_part=None, home_start_mib=None):
     root_name = "root" if root_part_type == PART_TYPE_LINUX else "lvm"
+    root_end_mib = int(home_start_mib) if home_part else int(end_mib)
     script = (
         f"{_part(disk, boot_num)} : name=boot, start={int(start_mib)}MiB, size={BOOT_SIZE_MIB}MiB, "
         f"type={PART_TYPE_LINUX}\n"
         f"{_part(disk, root_num)} : name={root_name}, start={int(boot_end_mib)}MiB, "
-        f"size={int(end_mib - boot_end_mib)}MiB, "
+        f"size={root_end_mib - int(boot_end_mib)}MiB, "
         f"type={root_part_type}\n"
     )
+    if home_part:
+        script += (
+            f"{home_part} : name=home, start={int(home_start_mib)}MiB, "
+            f"size={int(end_mib) - int(home_start_mib)}MiB, "
+            f"type={PART_TYPE_LINUX}\n"
+        )
     return [
         "bash",
         "-c",
@@ -1208,14 +1218,18 @@ def get_disk_layout(disk_path):
     return layout
 
 
-def detect_existing_efi_partitions(disk_path=None):
+def detect_existing_efi_partitions(disk_path=None, prefer_disk=None):
     found = []
     seen = set()
+    live_disks = _live_medium_disks()
 
     def add(path, size=None, fstype="vfat", label="", typename=""):
         if not path or path in seen or not path.startswith("/dev/"):
             return
         parent = get_parent_disk(path)
+        if parent in live_disks or path in live_disks:
+            print(f"  skip EFI {path}: on live boot medium")
+            return
         if disk_path and parent != disk_path and path != disk_path:
             if not _part_belongs_to_disk(path, disk_path):
                 return
@@ -1304,7 +1318,10 @@ def detect_existing_efi_partitions(disk_path=None):
     for device in data.get("blockdevices") or []:
         consider(device)
 
-    found.sort(key=lambda e: e.get("score", 0), reverse=True)
+    found.sort(
+        key=lambda e: (1 if prefer_disk and e.get("parent") == prefer_disk else 0, e.get("score", 0)),
+        reverse=True,
+    )
     print(f"detect_existing_efi_partitions({disk_path}) -> {[e['path'] for e in found]}")
     return found
 
@@ -1313,7 +1330,7 @@ def storage_scheme_for_fs(fs):
     fs = (fs or "ext4").lower()
     if fs == "btrfs":
         return SCHEME_BTRFS
-    return SCHEME_LVM
+    return SCHEME_PLAIN
 
 
 def _human_size(num_bytes):
@@ -1545,7 +1562,7 @@ class DiskPage(BaseConfigurationPage):
         self.dual_boot = QCheckBox("Dual boot mode (use free space, keep other OS)")
         self.preserve_efi = QCheckBox("Preserve existing EFI partition")
         self.preserve_efi.setChecked(True)
-        self.separate_home = QCheckBox("Separate /home LV")
+        self.separate_home = QCheckBox("Separate /home partition")
         self.layout_label = QLabel("Install location (click free space or an unused partition)")
         self.layout_bar = DiskLayoutBar()
         self._layout_disk = None
@@ -1638,12 +1655,13 @@ class DiskPage(BaseConfigurationPage):
             self.separate_home.setChecked(False)
             self.separate_home.setEnabled(False)
             self.separate_home.setText("Separate /home (btrfs uses subvolumes)")
-        elif scheme == SCHEME_LVM:
-            self.separate_home.setEnabled(True)
-            self.separate_home.setText("Separate /home LV")
+        elif self.encrypt_check.isChecked():
+            self.separate_home.setChecked(False)
+            self.separate_home.setEnabled(False)
+            self.separate_home.setText("Separate /home (not available with encryption)")
         else:
             self.separate_home.setEnabled(True)
-            self.separate_home.setText("Separate /home LV")
+            self.separate_home.setText("Separate /home partition")
         if not self.dual_boot.isChecked():
             self.status_label.setText("")
 
@@ -1721,7 +1739,8 @@ class DiskPage(BaseConfigurationPage):
         self._layout_disk = disk
 
         efi_list = detect_existing_efi_partitions(
-            disk if disk and backend.disk_is_portable(disk) else None
+            disk if disk and backend.disk_is_portable(disk) else None,
+            prefer_disk=disk,
         )
         self.efi_combo.clear()
         for e in efi_list:
@@ -1757,6 +1776,7 @@ class DiskPage(BaseConfigurationPage):
         self.show_toast(f"{_segment_name(seg)} cannot be used: {seg['reason']}")
 
     def _on_encrypt_toggled(self, checked):
+        self._on_fs_changed()
         self.passphrase_edit.setVisible(bool(checked))
         self.passphrase_confirm.setVisible(bool(checked))
         if not checked:
@@ -1786,10 +1806,15 @@ class DiskPage(BaseConfigurationPage):
         if dual:
             self.preserve_efi.setChecked(True)
         preserve = bool(dual)
-        separate_home = self.separate_home.isChecked() and scheme != SCHEME_BTRFS
+        separate_home = (
+            self.separate_home.isChecked()
+            and scheme != SCHEME_BTRFS
+            and not self.encrypt_check.isChecked()
+        )
+        home_part = None
         is_uefi = os.path.exists("/sys/firmware/efi")
         root_part_type = (
-            PART_TYPE_LINUX if scheme == SCHEME_BTRFS else PART_TYPE_LVM
+            PART_TYPE_LINUX if scheme in (SCHEME_BTRFS, SCHEME_PLAIN) else PART_TYPE_LVM
         )
 
         commands = []
@@ -1800,6 +1825,7 @@ class DiskPage(BaseConfigurationPage):
         vg_name = None
         if scheme in (SCHEME_THIN, SCHEME_LVM):
             vg_name = _pick_vg_name(LVM_VG_PREFERRED, disk_path=primary_disk)
+            separate_home = False
 
         if dual:
             if not is_uefi:
@@ -1821,7 +1847,7 @@ class DiskPage(BaseConfigurationPage):
             empty = chosen["path"] if chosen["kind"] == "part" else None
             region = None if empty else (f"{chosen['start_mib']}MiB", f"{chosen['end_mib']}MiB")
             portable = backend.disk_is_portable(primary_disk)
-            efi_list = detect_existing_efi_partitions(primary_disk if portable else None)
+            efi_list = detect_existing_efi_partitions(primary_disk if portable else None, prefer_disk=primary_disk)
             selected_efi = self.efi_combo.currentData()
             if not selected_efi:
                 raw = self.efi_combo.currentText().strip()
@@ -1852,6 +1878,11 @@ class DiskPage(BaseConfigurationPage):
                     commands.append(["mkfs.btrfs", "-f", empty])
                     partitions.append(
                         {"device": empty, "mountpoint": "/", "fstype": "btrfs"}
+                    )
+                elif scheme == SCHEME_PLAIN:
+                    separate_home = False
+                    partitions.append(
+                        {"device": empty, "mountpoint": "/", "fstype": fs}
                     )
                 else:
                     partitions.append(
@@ -1889,6 +1920,11 @@ class DiskPage(BaseConfigurationPage):
                 if os.path.exists(root_part):
                     self.show_toast("Refusing to format an existing partition for dual boot.")
                     return
+                if separate_home:
+                    home_part = get_next_partition_device(primary_disk, root_num)
+                    if not home_part or os.path.exists(home_part):
+                        self.show_toast("Could not determine a free partition number for /home.")
+                        return
 
                 start_mib = _parse_mib(region[0])
                 end_mib = _parse_mib(region[1])
@@ -1897,6 +1933,15 @@ class DiskPage(BaseConfigurationPage):
                     return
                 boot_end_mib = start_mib + BOOT_SIZE_MIB
                 expect_parts = root_num
+                home_start_mib = None
+                if home_part:
+                    home_num = int(re.search(r"(\d+)$", home_part).group(1))
+                    expect_parts = max(root_num, home_num)
+                    usable_mib = int(end_mib - boot_end_mib)
+                    root_mib = max(usable_mib * 4 // 10, 8192)
+                    if root_mib >= usable_mib - 2048:
+                        root_mib = usable_mib // 2
+                    home_start_mib = boot_end_mib + root_mib
                 commands.extend(
                     [
                         _dual_boot_sfdisk_append(
@@ -1907,6 +1952,8 @@ class DiskPage(BaseConfigurationPage):
                             boot_end_mib,
                             end_mib,
                             root_part_type=root_part_type,
+                            home_part=home_part,
+                            home_start_mib=home_start_mib,
                         ),
                         ["partprobe", primary_disk],
                         ["udevadm", "settle", "--timeout=30"],
@@ -1921,6 +1968,14 @@ class DiskPage(BaseConfigurationPage):
                     partitions.append(
                         {"device": root_part, "mountpoint": "/", "fstype": "btrfs"}
                     )
+                elif scheme == SCHEME_PLAIN:
+                    partitions.append(
+                        {"device": root_part, "mountpoint": "/", "fstype": fs}
+                    )
+                    if home_part:
+                        partitions.append(
+                            {"device": home_part, "mountpoint": "/home", "fstype": fs}
+                        )
                 else:
                     partitions.append(
                         {
@@ -1957,15 +2012,24 @@ class DiskPage(BaseConfigurationPage):
                 boot_part = _part(primary_disk, 2)
                 root_part = _part(primary_disk, 3)
                 expect_parts = 3
+            home_start_mib = None
 
             boot_end = boot_start + BOOT_SIZE_MIB
+            if separate_home and scheme == SCHEME_PLAIN:
+                home_part = _part(primary_disk, 4)
+                expect_parts = 4
+                usable_mib = disk_mib - boot_end
+                root_mib = max(usable_mib * 4 // 10, 8192)
+                if root_mib >= usable_mib - 2048:
+                    root_mib = usable_mib // 2
+                home_start_mib = boot_end + root_mib
             commands.extend(
                 [
                     ["wipefs", "-af", primary_disk],
                     _sfdisk_cmd(
                         primary_disk,
                         _clean_install_sfdisk_script(
-                            is_uefi, root_part_type=root_part_type
+                            is_uefi, root_part_type=root_part_type, home_start_mib=home_start_mib
                         ),
                     ),
                     ["partprobe", primary_disk],
@@ -1985,6 +2049,14 @@ class DiskPage(BaseConfigurationPage):
                 partitions.append(
                     {"device": root_part, "mountpoint": "/", "fstype": "btrfs"}
                 )
+            elif scheme == SCHEME_PLAIN:
+                partitions.append(
+                    {"device": root_part, "mountpoint": "/", "fstype": fs}
+                )
+                if home_part:
+                    partitions.append(
+                        {"device": home_part, "mountpoint": "/home", "fstype": fs}
+                    )
             else:
                 partitions.append(
                     {
@@ -2021,6 +2093,7 @@ class DiskPage(BaseConfigurationPage):
             "lvm_usable_mib": usable,
             "separate_boot": bool(boot_part) if dual else True,
             "separate_home": separate_home,
+            "home_partition": home_part,
             "expect_partitions": expect_parts,
             "commands": commands,
             "partitions": partitions,

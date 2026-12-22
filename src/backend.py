@@ -2667,7 +2667,7 @@ def disk_is_portable(disk_device):
     except Exception:
         return False
     tags = (r.stdout or "").split()
-    return bool(tags) and (tags[0] == "1" or "usb" in tags[1:])
+    return "usb" in tags[1:]
 
 
 def partition_nodes_ready(disk_device, expect_count):

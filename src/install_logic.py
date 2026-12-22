@@ -583,6 +583,7 @@ def _reclaim_efi_nvram(progress_callback=None, keep_windows=True):
     ok, _, out = _run_command(["efibootmgr"], "List EFI boot entries", progress_callback, timeout=15)
     current = None
     drop = []
+    keep_windows_nums = set()
     if ok and out:
         for line in out.splitlines():
             if line.startswith("BootCurrent:"):
@@ -595,6 +596,7 @@ def _reclaim_efi_nvram(progress_callback=None, keep_windows=True):
             if current and num == current:
                 continue
             if keep_windows and ("windows" in label or "microsoft" in label):
+                keep_windows_nums.add(num)
                 continue
             drop.append(num)
     for num in drop:
@@ -613,6 +615,8 @@ def _reclaim_efi_nvram(progress_callback=None, keep_windows=True):
     keep_boot = set()
     if current:
         keep_boot.add("Boot%s-" % current)
+    for num in keep_windows_nums:
+        keep_boot.add("Boot%s-" % num)
     prefixes = (
         "PK-",
         "PKDefault-",
@@ -694,7 +698,25 @@ def _add_uefi_boot_entry(efi_partition_device, efi_install_id, progress_callback
     )
     if not ok:
         return False, err or "efibootmgr -c failed"
-    return True, ""
+    return _verify_uefi_boot_entry(efi_install_id, progress_callback)
+
+
+def _verify_uefi_boot_entry(efi_install_id, progress_callback=None):
+    arch = get_host_architecture()
+    want = ("\\EFI\\" + efi_install_id + "\\" + arch["efi_shim"]).lower()
+    ok, err, out = _run_command(["efibootmgr", "-v"], "Verify NVRAM boot entry", progress_callback, timeout=15)
+    if not ok:
+        return False, err or "efibootmgr -v failed"
+    for line in (out or "").splitlines():
+        m = re.match(r"Boot[0-9A-Fa-f]{4}\*?\s+(.*)$", line)
+        if not m:
+            continue
+        rest = m.group(1)
+        label = rest.split("\t", 1)[0].strip()
+        if label == efi_install_id and want in rest.replace("/", "\\").lower():
+            print("Verified NVRAM boot entry for %s" % efi_install_id)
+            return True, ""
+    return False, "No %s boot entry pointing at %s was found after efibootmgr -c" % (efi_install_id, want)
 
 
 def _concat_files(paths, out_path):
@@ -1674,10 +1696,13 @@ def _install_uefi_bootloader(target_root, primary_disk, efi_partition_device, pr
         if not ok:
             print(f"Warning: could not stage bootx64.efi: {err}")
 
-        ok, err = _install_efi_boot_fallback(tmp_mount, shim_src, grub_src, arch, progress_callback)
-        if not ok:
-            _run_command(["umount", tmp_mount], "Unmount ESP", progress_callback, timeout=15)
-            return False, err, None
+        if portable or not (dual_boot or preserve_efi):
+            ok, err = _install_efi_boot_fallback(tmp_mount, shim_src, grub_src, arch, progress_callback)
+            if not ok:
+                _run_command(["umount", tmp_mount], "Unmount ESP", progress_callback, timeout=15)
+                return False, err, None
+        else:
+            print("Keeping existing EFI/BOOT files on the preserved EFI partition.")
 
         # When boot_partition_device given (separate /boot), use its UUID so GRUB reads from /boot partition
         boot_dir = os.path.join(target_root, "boot")

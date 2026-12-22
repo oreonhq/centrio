@@ -11,6 +11,7 @@ import backend
 SCHEME_THIN = "lvm_thin"
 SCHEME_LVM = "lvm"
 SCHEME_BTRFS = "btrfs"
+SCHEME_PLAIN = "plain"
 
 _LVM_POOL = "pool"
 _LVM_ROOT = "root"
@@ -453,6 +454,45 @@ def main():
         }))
         return
 
+    if scheme == "plain":
+        if not os.path.exists(part):
+            die("root partition missing: %s" % part)
+        try:
+            BlockDev.fs_wipe(part, True, True)
+        except Exception:
+            pass
+        settle(10)
+        if fstype == "xfs":
+            if not BlockDev.fs_xfs_mkfs(part, None):
+                die("mkfs.xfs failed on %s" % part)
+        elif fstype == "btrfs":
+            if not BlockDev.fs_btrfs_mkfs(part, None):
+                die("mkfs.btrfs failed on %s" % part)
+        else:
+            if not BlockDev.fs_ext4_mkfs(part, None):
+                die("mkfs.ext4 failed on %s" % part)
+        settle(10)
+        home_dev = None
+        home_part = cfg.get("home_part")
+        if separate_home and home_part:
+            if not os.path.exists(home_part):
+                die("home partition missing: %s" % home_part)
+            try:
+                BlockDev.fs_wipe(home_part, True, True)
+            except Exception:
+                pass
+            settle(10)
+            if fstype == "xfs":
+                if not BlockDev.fs_xfs_mkfs(home_part, None):
+                    die("mkfs.xfs failed on %s" % home_part)
+            else:
+                if not BlockDev.fs_ext4_mkfs(home_part, None):
+                    die("mkfs.ext4 failed on %s" % home_part)
+            settle(10)
+            home_dev = home_part
+        print(json.dumps({"root": part, "home": home_dev, "vg": None, "scheme": scheme}))
+        return
+
     if scheme == "btrfs":
         if not os.path.exists(part):
             die("btrfs partition missing: %s" % part)
@@ -484,7 +524,7 @@ def apply_root_storage(disk_config, progress_callback=None):
     if not isinstance(disk_config, dict):
         return False, "invalid disk config"
 
-    scheme = disk_config.get("storage_scheme") or SCHEME_LVM
+    scheme = disk_config.get("storage_scheme") or SCHEME_PLAIN
     root_part = disk_config.get("lvm_pv")
     if not root_part:
         return False, "missing root/PV partition"
@@ -522,10 +562,14 @@ def apply_root_storage(disk_config, progress_callback=None):
         "root_virt_bytes": int(root_virt),
         "home_virt_bytes": int(home_virt),
         "dual_boot": bool(disk_config.get("dual_boot")),
+        "home_part": disk_config.get("home_partition"),
     }
 
     if progress_callback:
-        progress_callback(f"Creating {scheme} root storage with LVM CLI...", None)
+        if scheme in (SCHEME_THIN, SCHEME_LVM):
+            progress_callback(f"Creating {scheme} root storage with LVM CLI...", None)
+        else:
+            progress_callback("Creating root storage...", None)
 
     primary_disk = (disk_config.get("target_disks") or [None])[0]
     if primary_disk and not os.path.exists(root_part):
@@ -603,6 +647,15 @@ def apply_root_storage(disk_config, progress_callback=None):
             disk_config["lvm_pool"] = _LVM_POOL if scheme == SCHEME_THIN else None
             disk_config["lvm_root_lv"] = _LVM_ROOT
             disk_config["lvm_home_lv"] = _LVM_HOME if separate_home else None
+        elif scheme == SCHEME_PLAIN:
+            root_dev = root_dev or root_part
+            if separate_home and disk_config.get("home_partition"):
+                home_dev = home_dev or disk_config.get("home_partition")
+            else:
+                home_dev = None
+            disk_config["lvm_pool"] = None
+            disk_config["lvm_root_lv"] = None
+            disk_config["lvm_home_lv"] = None
         else:
             root_dev = root_dev or root_part
             home_dev = None
