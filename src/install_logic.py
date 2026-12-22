@@ -1543,6 +1543,39 @@ def _find_shim_grub_on_host():
     return None, None, None
 
 
+def _same_efi_file(a, b):
+    ok, _, _ = _run_command(["cmp", "-s", a, b], "Compare EFI files", None, timeout=15)
+    return ok
+
+
+def _protect_windows_efi_fallback(tmp_mount, shim_src, arch, progress_callback=None):
+    efi_boot = os.path.join(tmp_mount, "EFI", "BOOT")
+    dest = os.path.join(efi_boot, arch["efi_boot"])
+    bak = dest + ".windows.bak"
+    bootmgfw = os.path.join(tmp_mount, "EFI", "Microsoft", "Boot", "bootmgfw.efi")
+    oreon_shim = os.path.join(tmp_mount, "EFI", BOOTLOADER_ID, arch["efi_shim"])
+    dest_exists = _efi_file_readable(dest)
+    dest_is_oreon = dest_exists and (
+        _same_efi_file(dest, shim_src) or (_efi_file_readable(oreon_shim) and _same_efi_file(dest, oreon_shim))
+    )
+    if dest_exists and not dest_is_oreon and not _efi_file_readable(bak):
+        ok, err, _ = _run_command(["cp", dest, bak], "Back up Windows EFI fallback", progress_callback)
+        if not ok:
+            print(f"Warning: could not back up EFI/BOOT fallback: {err}")
+    if _efi_file_readable(bak) and (not dest_exists or not _same_efi_file(dest, bak)):
+        if not _ensure_directory(efi_boot, progress_callback):
+            return
+        ok, err, _ = _run_command(["cp", bak, dest], "Restore Windows EFI fallback", progress_callback)
+        if not ok:
+            print(f"Warning: could not restore EFI/BOOT fallback: {err}")
+    elif not _efi_file_readable(bak) and _efi_file_readable(bootmgfw) and (not dest_exists or dest_is_oreon):
+        if not _ensure_directory(efi_boot, progress_callback):
+            return
+        ok, err, _ = _run_command(["cp", bootmgfw, dest], "Restore Windows EFI fallback from bootmgfw", progress_callback)
+        if not ok:
+            print(f"Warning: could not restore EFI/BOOT fallback: {err}")
+
+
 def _install_efi_boot_fallback(tmp_mount, shim_src, grub_src, arch, progress_callback=None):
     efi_boot = os.path.join(tmp_mount, "EFI", "BOOT")
     if not _ensure_directory(efi_boot, progress_callback):
@@ -1703,6 +1736,7 @@ def _install_uefi_bootloader(target_root, primary_disk, efi_partition_device, pr
                 return False, err, None
         else:
             print("Keeping existing EFI/BOOT files on the preserved EFI partition.")
+            _protect_windows_efi_fallback(tmp_mount, shim_src, arch, progress_callback)
 
         # When boot_partition_device given (separate /boot), use its UUID so GRUB reads from /boot partition
         boot_dir = os.path.join(target_root, "boot")
@@ -1905,6 +1939,33 @@ def _patch_grub_default_os_prober(target_root, enable, progress_callback=None):
     return _write_file_as_root(grub_default, content, progress_callback)
 
 
+def _verify_windows_grub_entry(target_root, progress_callback=None):
+    bootmgfw = os.path.join(
+        target_root, "boot", "efi", "EFI", "Microsoft", "Boot", "bootmgfw.efi"
+    )
+    if not _efi_file_readable(bootmgfw):
+        return
+    cfg_path = os.path.join(target_root, "boot", "grub2", "grub.cfg")
+    ok, _, content = _run_command(["cat", cfg_path], "Read target grub.cfg", progress_callback, timeout=10)
+    if ok and content and "EFI/Microsoft/Boot/bootmgfw.efi" in content:
+        return
+    esp_uuid = _get_uuid_for_mount_target(os.path.join(target_root, "boot", "efi"))
+    if esp_uuid:
+        search = "search --no-floppy --fs-uuid --set=root %s" % esp_uuid
+    else:
+        search = "search --no-floppy --file --set=root /EFI/Microsoft/Boot/bootmgfw.efi"
+    entry = (
+        "\nmenuentry 'Windows Boot Manager' --class windows --class os {\n"
+        "    insmod part_gpt\n"
+        "    insmod fat\n"
+        "    %s\n"
+        "    chainloader /EFI/Microsoft/Boot/bootmgfw.efi\n"
+        "}\n"
+    ) % search
+    if _write_file_as_root(cfg_path, (content or "") + entry, progress_callback):
+        print("Appended Windows Boot Manager entry to grub.cfg.")
+
+
 def _generate_grub_cfg(target_root, primary_disk, is_uefi, progress_callback=None, dual_boot=False):
     """Generate /boot/grub2/grub.cfg for target (must run inside chroot to see target's /boot). Returns (success, error_msg).
     If grub2-mkconfig produces empty/small output, falls back to copying grub.cfg from the live env and patching root UUID."""
@@ -2016,6 +2077,9 @@ def install_bootloader(target_root, primary_disk, efi_partition_device, progress
     )
     if not ok:
         return False, err, None
+
+    if dual_boot and uefi:
+        _verify_windows_grub_entry(target_root, progress_callback)
 
     verification = {
         "uefi": uefi,

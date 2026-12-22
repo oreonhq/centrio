@@ -1863,9 +1863,46 @@ class DiskPage(BaseConfigurationPage):
                 {"device": selected_efi, "mountpoint": "/boot/efi", "fstype": "vfat"}
             )
             if empty:
-                root_part = empty
-                boot_part = None
-                expect_parts = int(re.search(r"(\d+)$", empty).group(1))
+                if layout["pttype"] != "gpt":
+                    self.show_toast("Installing into an existing partition requires a GPT partition table.")
+                    return
+                reuse_num = int(re.search(r"(\d+)$", empty).group(1))
+                start_mib = (int(chosen["start"]) + 1024 * 1024 - 1) // (1024 * 1024)
+                end_mib = (int(chosen["start"]) + int(chosen["size"])) // (1024 * 1024)
+                if end_mib - start_mib < MIN_FREE_MIB:
+                    self.show_toast("The selected partition is too small for /boot + root.")
+                    return
+                boot_part = empty
+                boot_num = reuse_num
+                root_part = get_next_partition_device(primary_disk, reuse_num)
+                if not root_part or os.path.exists(root_part):
+                    self.show_toast("Could not determine a free partition number for root.")
+                    return
+                root_num = int(re.search(r"(\d+)$", root_part).group(1))
+                expect_parts = root_num
+                boot_end_mib = start_mib + BOOT_SIZE_MIB
+                commands.extend(
+                    [
+                        ["sfdisk", "--delete", primary_disk, str(reuse_num)],
+                        ["partprobe", primary_disk],
+                        ["udevadm", "settle", "--timeout=30"],
+                        _dual_boot_sfdisk_append(
+                            primary_disk,
+                            boot_num,
+                            root_num,
+                            start_mib,
+                            boot_end_mib,
+                            end_mib,
+                            root_part_type=root_part_type,
+                        ),
+                        ["partprobe", primary_disk],
+                        ["udevadm", "settle", "--timeout=30"],
+                        ["mkfs.ext4", "-F", boot_part],
+                    ]
+                )
+                partitions.append(
+                    {"device": boot_part, "mountpoint": "/boot", "fstype": "ext4"}
+                )
                 try:
                     sz = subprocess.run(
                         ["lsblk", "-b", "-dn", "-o", "SIZE", empty],
@@ -1875,14 +1912,13 @@ class DiskPage(BaseConfigurationPage):
                 except Exception:
                     usable = 8192
                 if scheme == SCHEME_BTRFS:
-                    commands.append(["mkfs.btrfs", "-f", empty])
                     partitions.append(
-                        {"device": empty, "mountpoint": "/", "fstype": "btrfs"}
+                        {"device": root_part, "mountpoint": "/", "fstype": "btrfs"}
                     )
                 elif scheme == SCHEME_PLAIN:
                     separate_home = False
                     partitions.append(
-                        {"device": empty, "mountpoint": "/", "fstype": fs}
+                        {"device": root_part, "mountpoint": "/", "fstype": fs}
                     )
                 else:
                     partitions.append(
