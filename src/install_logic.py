@@ -1947,8 +1947,9 @@ def _verify_windows_grub_entry(target_root, progress_callback=None):
         return
     cfg_path = os.path.join(target_root, "boot", "grub2", "grub.cfg")
     ok, _, content = _run_command(["cat", cfg_path], "Read target grub.cfg", progress_callback, timeout=10)
-    if ok and content and "EFI/Microsoft/Boot/bootmgfw.efi" in content:
+    if not ok or not content or "efi/microsoft/boot/bootmgfw.efi" in content.lower():
         return
+    _ensure_windows_grub_entry(target_root, progress_callback)
     esp_uuid = _get_uuid_for_mount_target(os.path.join(target_root, "boot", "efi"))
     if esp_uuid:
         search = "search --no-floppy --fs-uuid --set=root %s" % esp_uuid
@@ -1974,8 +1975,6 @@ def _generate_grub_cfg(target_root, primary_disk, is_uefi, progress_callback=Non
 
     if dual_boot:
         _patch_grub_default_os_prober(target_root, enable=True, progress_callback=progress_callback)
-        if is_uefi:
-            _ensure_windows_grub_entry(target_root, progress_callback)
         os_prober_env = "false"
         mkconfig_timeout = 180
     else:

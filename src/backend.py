@@ -553,6 +553,9 @@ def _run_in_chroot(target_root, command_list, description, progress_callback=Non
             ("efivars", "efivarfs",            mount_points.get("efivars"), "efivarfs",["nosuid","noexec","nodev"]), # Source is the fstype
         ]
 
+        if "grub2-mkconfig" in command_list and os.path.isdir("/run/udev/data"):
+            mount_commands.append(("udev", "/run/udev/data", os.path.join(target_root, "run/udev/data"), None, ["bind", "ro"]))
+
         for name, source, target, fstype, options_list in mount_commands:
             # Skip resolv.conf if host has none
             if name == "resolv" and not os.path.exists(host_resolv):
@@ -1829,7 +1832,7 @@ def regenerate_grub_cfg_in_chroot(target_root, progress_callback=None):
     _DBUS_UNSET = ["DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"]
     ok, err, _ = _run_in_chroot(
         target_root,
-        ["env", "GRUB_DISABLE_OS_PROBER=true", "grub2-mkconfig", "-o", "/boot/grub2/grub.cfg"],
+        ["grub2-mkconfig", "-o", "/boot/grub2/grub.cfg"],
         "Regenerate GRUB config (grub-btrfs snapshot entries)",
         progress_callback,
         timeout=60,
@@ -4280,7 +4283,7 @@ GRUB_BTRFS_SNAPSHOT_KERNEL_PARAMETERS=\"systemd.volatile=state\"
         # the submenu stanza AND grub-btrfs.cfg so the menu is present on first boot.
         ok_g, err_g, _ = _run_in_chroot(
             target_root,
-            ["env", "GRUB_DISABLE_OS_PROBER=true", "grub2-mkconfig", "-o", "/boot/grub2/grub.cfg"],
+            ["grub2-mkconfig", "-o", "/boot/grub2/grub.cfg"],
             "Initial GRUB refresh for snapshot submenu",
             progress_callback,
             timeout=120,
