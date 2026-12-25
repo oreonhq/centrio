@@ -34,6 +34,7 @@ class ProgressPage(QWidget):
         self.main_window = None
         self.stop_requested = False
         self.installation_error = None
+        self.missing_packages = []
         self.target_root = "/mnt/sysimage"
         self.signals = _ProgressSignals()
         self.signals.update.connect(self._on_progress)
@@ -46,6 +47,8 @@ class ProgressPage(QWidget):
     def _on_done(self, success, error):
         if success:
             self._on_progress("Installation finished successfully.", 1.0)
+            if self.main_window is not None:
+                self.main_window.finished_page.set_missing_packages(self.missing_packages)
             QTimer.singleShot(1500, lambda: self.main_window.navigate_to_page("finished"))
         else:
             self._on_progress(f"Installation failed: {error}", self.progress_bar.value() / 100.0)
@@ -90,6 +93,7 @@ class ProgressPage(QWidget):
         )
         if not has_extra_work:
             print("No additional packages selected - base system only")
+            backend.missing_install_packages.clear()
             return True, ""
 
         needs_network = bool(
@@ -139,6 +143,7 @@ class ProgressPage(QWidget):
     def start_installation(self, main_window, config_data):
         self.main_window = main_window
         self.stop_requested = False
+        self.missing_packages = []
         self.progress_bar.setValue(0)
         self.progress_label.setText("Preparing installation...")
         t = threading.Thread(target=self._run_installation_steps, args=(config_data,), daemon=True)
@@ -476,6 +481,7 @@ class ProgressPage(QWidget):
                 raise RuntimeError(cfg_err or "System configuration failed")
 
             pkg_ok, pkg_err = self._install_additional_packages(config_data, offline_install)
+            self.missing_packages = list(backend.missing_install_packages)
             if not pkg_ok:
                 raise RuntimeError(pkg_err or "Additional package installation failed")
 

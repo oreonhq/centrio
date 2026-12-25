@@ -127,10 +127,21 @@ def main():
     # Qt colors, which is exactly what looked wrong.
     os.environ.setdefault("QT_QPA_PLATFORMTHEME", "kde")
 
+    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication, QStyleFactory
     from window import CentrioInstallerWindow
 
     app = QApplication(sys.argv)
+    app.setDesktopFileName("liveinst")
+    app_icon = QIcon.fromTheme("centrio")
+    if app_icon.isNull():
+        _here = Path(__file__).resolve().parent
+        for _cand in (_here / "icons" / "centrio.svg", _here.parent / "icons" / "centrio.svg"):
+            if _cand.is_file():
+                app_icon = QIcon(str(_cand))
+                break
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
 
     # The KDE platform theme sets the style automatically to Breeze when running
     # on KDE.  If for some reason it didn't (non-KDE live session), force it.
@@ -154,10 +165,21 @@ def main():
             color: palette(highlighted-text);
             font-weight: 600;
         }
+        QPushButton#primaryButton:disabled {
+            background-color: palette(mid);
+            color: palette(placeholder-text);
+        }
         QPushButton#dangerButton {
-            background-color: palette(highlight);
-            color: palette(highlighted-text);
+            background-color: #c0392b;
+            color: #ffffff;
             font-weight: 600;
+        }
+        QPushButton#dangerButton:hover {
+            background-color: #a93226;
+        }
+        QPushButton#dangerButton:disabled {
+            background-color: palette(mid);
+            color: palette(placeholder-text);
         }
         """
     )

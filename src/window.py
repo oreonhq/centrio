@@ -21,6 +21,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QStackedWidget,
     QStatusBar,
@@ -222,9 +223,12 @@ class CentrioInstallerWindow(QMainWindow):
         elif is_main_page:
             if current_page_name == "summary":
                 # --- Begin Installation --- 
+                if not self.next_button.isEnabled():
+                    return
                 if not self.summary_page.accounts_ready():
                     self.update_navigation()
                     return
+                self.next_button.setEnabled(False)
                 self.final_config.pop("accounts", None)
                 if self.summary_page.is_server_install():
                     try:
@@ -270,6 +274,20 @@ class CentrioInstallerWindow(QMainWindow):
 
     def exit_window(self, button=None):
         """Handles the action for the Abort/Exit button."""
+        current_page_name, _, _, _ = self.get_current_page_info()
+        if current_page_name == "progress":
+            question = "Abort the installation? The target disk may be left incomplete."
+        else:
+            question = "Abort setup and close the installer?"
+        answer = QMessageBox.question(
+            self,
+            "Abort",
+            question,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
         print("Installation aborted by user.")
         print("Exiting Centrio Installer...")
         self.close()

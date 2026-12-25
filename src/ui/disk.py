@@ -1608,6 +1608,7 @@ class DiskPage(BaseConfigurationPage):
         self._on_encrypt_toggled(False)
 
         btn = QPushButton("Apply Storage Settings")
+        btn.setObjectName("primaryButton")
         btn.clicked.connect(self.apply_settings_and_return)
         self.page_layout.addWidget(btn)
         self.page_layout.addStretch(1)

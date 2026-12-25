@@ -1454,6 +1454,29 @@ def install_packages_enhanced(target_root, package_config, progress_callback=Non
     print("Enhanced package installation completed successfully.")
     return True, ""
 
+missing_install_packages = []
+
+
+def _note_missing_packages(names):
+    for name in names:
+        if name and name not in missing_install_packages:
+            missing_install_packages.append(name)
+
+
+def _missing_from_dnf_output(text, requested):
+    found = []
+    for line in (text or "").splitlines():
+        m = re.search(r"(?:No match for argument|Unable to find a match(?:es)?(?: for argument)?):\s*(\S+)", line)
+        if not m:
+            continue
+        name = m.group(1).strip().strip(' \'".,')
+        if name not in requested and ("@" + name) in requested:
+            name = "@" + name
+        if name not in found:
+            found.append(name)
+    return found
+
+
 def _install_packages_dnf_impl(target_root, packages, progress_callback=None, keep_cache=True, cacheonly=False):
     """Implementation of DNF package installation with progress tracking.
 
@@ -1496,6 +1519,7 @@ def _install_packages_dnf_impl(target_root, packages, progress_callback=None, ke
     dnf_cmd.extend([
         "install",
         "-y",
+        "--skip-unavailable",
         "--nogpgcheck",
         f"--installroot={target_root}",
         f"--releasever={releasever}",
@@ -1532,6 +1556,7 @@ def _install_packages_dnf_impl(target_root, packages, progress_callback=None, ke
     # --- Execute DNF and Stream Output --- 
     process = None
     stderr_output = ""
+    stdout_lines = []
     try:
         process = subprocess.Popen(
             dnf_cmd,
@@ -1555,6 +1580,7 @@ def _install_packages_dnf_impl(target_root, packages, progress_callback=None, ke
         if process.stdout is not None:
             for line in iter(process.stdout.readline, ''):
                 line_strip = line.strip()
+                stdout_lines.append(line_strip)
                 if not line_strip:
                     continue
                 
@@ -1641,6 +1667,9 @@ def _install_packages_dnf_impl(target_root, packages, progress_callback=None, ke
             stderr_output = process.stderr.read()
             process.stderr.close()
         
+        dnf_output = "\n".join(stdout_lines) + "\n" + (stderr_output or "")
+        _note_missing_packages(_missing_from_dnf_output(dnf_output, packages))
+
         if return_code != 0:
             stderr_text = stderr_output.strip() if stderr_output else ""
             
@@ -1774,8 +1803,11 @@ def install_flatpak_packages(target_root, flatpak_packages, progress_callback=No
             "flatpak", "install", "-y", "--system", "flathub", package
         ]
         
-        success, err, _ = _run_in_chroot(target_root, install_cmd, f"Install Flatpak {package}", progress_callback, timeout=300)
+        success, err, out = _run_in_chroot(target_root, install_cmd, f"Install Flatpak {package}", progress_callback, timeout=300)
         if not success:
+            detail = f"{err or ''}\n{out or ''}".lower()
+            if any(t in detail for t in ("can't find ref", "no remote refs found", "nothing matches", "not found")):
+                _note_missing_packages([package])
             err_msg = f"Failed to install Flatpak package {package}: {err}"
             print(f"ERROR: {err_msg}")
             errors.append(err_msg)
@@ -4149,6 +4181,7 @@ def install_packages_on_live_copy(target_root, package_config, progress_callback
     """
     
     print("Installing additional packages on live environment copy...")
+    missing_install_packages.clear()
     
     # Get configuration
     packages = package_config.get("packages", [])
@@ -4187,7 +4220,11 @@ def install_packages_on_live_copy(target_root, package_config, progress_callback
             return False, err
 
     # --- BTRFS Snapper setup (when root subvolume used) ---
-    if btrfs_subvolumes:
+    snapper_related = ("snapper", "python3-dnf-plugin-snapper", "grub-btrfs", "inotify-tools")
+    snapper_missing = [p for p in snapper_related if p in missing_install_packages] if btrfs_subvolumes else []
+    if btrfs_subvolumes and snapper_missing:
+        print(f"Skipping snapper setup because these packages are missing: {' '.join(snapper_missing)}")
+    elif btrfs_subvolumes:
         if progress_callback:
             progress_callback("Configuring snapper for BTRFS rollback...", 0.35)
         ok_rpm, _, _ = _run_command(

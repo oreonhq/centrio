@@ -24,7 +24,18 @@ class FinishedPage(QWidget):
         reboot_button = QPushButton("Reboot Now")
         reboot_button.clicked.connect(self.on_reboot)
         layout.addWidget(reboot_button)
+
+        self.warning_label = QLabel("")
+        self.warning_label.setWordWrap(True)
+        self.warning_label.setStyleSheet("font-size: 8pt; color: palette(placeholder-text);")
+        self.warning_label.setVisible(False)
+        layout.addWidget(self.warning_label)
         layout.addStretch(1)
+
+    def set_missing_packages(self, packages):
+        lines = [f"warning: {p} was not installed due to it being missing" for p in packages or []]
+        self.warning_label.setText("\n".join(lines))
+        self.warning_label.setVisible(bool(lines))
 
     def on_reboot(self):
         print("Reboot requested.")

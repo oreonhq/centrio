@@ -2,7 +2,7 @@
 Type=Application
 Name=Install Oreon
 Comment=Install Oreon to your hard drive
-Icon=system-installer
+Icon=centrio
 Exec=python3 /usr/share/centrio/main.py
 Terminal=false
 Categories=System;Settings;
