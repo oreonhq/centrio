@@ -80,6 +80,77 @@ def settle(sec=30):
         pass
 
 
+
+def umount_btrfs_target(dev):
+    try:
+        with open("/proc/mounts", encoding="utf-8") as fh:
+            mounts = [ln.split() for ln in fh.read().splitlines()]
+    except OSError:
+        return
+    try:
+        real = os.path.realpath(dev)
+    except OSError:
+        real = dev
+    targets = []
+    for m in mounts:
+        if len(m) < 2:
+            continue
+        src = m[0].split("[", 1)[0]
+        try:
+            same = src == dev or os.path.realpath(src) == real
+        except OSError:
+            same = src == dev
+        if same:
+            targets.append(m[1].replace("\\040", " "))
+    for tgt in sorted(set(targets), key=lambda t: -t.count("/")):
+        subprocess.run(["umount", tgt], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os.path.ismount(tgt):
+            subprocess.run(["umount", "-l", tgt], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def forget_btrfs_device(dev):
+    subprocess.run(["btrfs", "device", "scan", "--forget", dev], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def release_btrfs_target(dev):
+    umount_btrfs_target(dev)
+    subprocess.run(["swapoff", dev], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for name in _holder_names(dev):
+        mapper = "/dev/mapper/%s" % name
+        umount_btrfs_target(mapper)
+        subprocess.run(["dmsetup", "remove", "--force", "--retry", name], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    forget_btrfs_device(dev)
+    try:
+        BlockDev.fs_wipe(dev, True, True)
+    except Exception:
+        pass
+    subprocess.run(["wipefs", "-a", "-f", dev], check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    forget_btrfs_device(dev)
+    settle(10)
+
+
+def mkfs_btrfs(dev):
+    last = ""
+    for attempt in range(6):
+        release_btrfs_target(dev)
+        try:
+            if BlockDev.fs_btrfs_mkfs(dev, None):
+                settle(10)
+                return
+            last = "mkfs.btrfs failed on %s" % dev
+        except Exception as e:
+            last = str(e)
+            if "busy" not in last.lower() and "resource busy" not in last.lower():
+                die("mkfs.btrfs failed on %s: %s" % (dev, last))
+        time.sleep(0.5)
+    die(last or ("mkfs.btrfs failed on %s" % dev))
+
 def _scrub_vg_dm(vg):
     """Remove only stale mappings for the fresh target VG before LVM creates it."""
     leaf = dm_leaf(vg)
@@ -466,8 +537,7 @@ def main():
             if not BlockDev.fs_xfs_mkfs(part, None):
                 die("mkfs.xfs failed on %s" % part)
         elif fstype == "btrfs":
-            if not BlockDev.fs_btrfs_mkfs(part, None):
-                die("mkfs.btrfs failed on %s" % part)
+            mkfs_btrfs(part)
         else:
             if not BlockDev.fs_ext4_mkfs(part, None):
                 die("mkfs.ext4 failed on %s" % part)
@@ -496,14 +566,7 @@ def main():
     if scheme == "btrfs":
         if not os.path.exists(part):
             die("btrfs partition missing: %s" % part)
-        try:
-            BlockDev.fs_wipe(part, True, True)
-        except Exception:
-            pass
-        settle(10)
-        if not BlockDev.fs_btrfs_mkfs(part, None):
-            die("mkfs.btrfs failed on %s" % part)
-        settle(10)
+        mkfs_btrfs(part)
         print(json.dumps({"root": part, "home": None, "vg": None, "scheme": scheme}))
         return
 
@@ -616,7 +679,11 @@ def apply_root_storage(disk_config, progress_callback=None):
 
         ok, err, out = backend._run_command(
             ["python3", script_path, cfg_path],
-            f"LVM CLI {scheme} layout",
+            (
+                f"LVM CLI {scheme} layout"
+                if scheme in (SCHEME_THIN, SCHEME_LVM)
+                else f"{scheme} layout"
+            ),
             progress_callback,
             timeout=600,
         )
